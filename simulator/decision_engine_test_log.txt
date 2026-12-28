@@ -1,0 +1,66 @@
+AWARE — Decision Engine test log  |  2026-11-19  |  no-RSU design
+Config: thresholds MONITOR<=60s / PREPARE<=30s / ACTIVE<=12s, boundary ±25 m, 3 consecutive updates, timeout 45s, stale >5s (all DRAFT, config.json)
+
+--- 1. Normal run — emergency on, cruise 10 m/s ---
+  t=0s  I1: NORMAL -> MONITOR
+  t=8s  ALERT V1: gap 248 m <= 250 m, Lane 1 — blinking once
+  t=9s  V1: Lane 1 -> Lane 2 (move aside, same speed 6 m/s)
+  t=10s  I1: MONITOR -> PREPARE
+  t=20s  I2: NORMAL -> MONITOR
+  t=28s  I1: PREPARE -> ACTIVE
+  t=45s  PASSAGE_CONFIRMED I1 (exit 425 m, 3 consecutive updates)
+  t=45s  I1: ACTIVE -> NORMAL
+  t=50s  I2: MONITOR -> PREPARE
+  t=60s  I3: NORMAL -> MONITOR
+  t=68s  I2: PREPARE -> ACTIVE
+  t=78s  ALERT V2: gap 248 m <= 250 m, Lane 1 — blinking once
+  t=79s  V2: Lane 1 -> Lane 2 (move aside, same speed 6 m/s)
+  t=85s  PASSAGE_CONFIRMED I2 (exit 825 m, 3 consecutive updates)
+  t=85s  I2: ACTIVE -> NORMAL
+  t=90s  I3: MONITOR -> PREPARE
+  t=108s  I3: PREPARE -> ACTIVE
+  t=125s  PASSAGE_CONFIRMED I3 (exit 1225 m, 3 consecutive updates)
+  t=125s  I3: ACTIVE -> NORMAL
+  PASSAGE_CONFIRMED: 3  unsafe transitions: 0  gate rejections: 0  final: {'I1': 'NORMAL', 'I2': 'NORMAL', 'I3': 'NORMAL'}
+  Vehicle alerts: ['ALERT V1: gap 248 m <= 250 m, Lane 1 — blinking once', 'ALERT V2: gap 248 m <= 250 m, Lane 1 — blinking once']
+  Lane changes: ['V1: Lane 1 -> Lane 2 (move aside, same speed 6 m/s)', 'V2: Lane 1 -> Lane 2 (move aside, same speed 6 m/s)']
+
+--- 2. No activation — emergency never hit ---
+  PASSAGE_CONFIRMED: 0  unsafe transitions: 0  gate rejections: 0  final: {'I1': 'NORMAL', 'I2': 'NORMAL', 'I3': 'NORMAL'}
+
+--- 3. Ambulance stops at 380 m (inside I1 entry, before exit) ---
+  t=0s  I1: NORMAL -> MONITOR
+  t=8s  ALERT V1: gap 248 m <= 250 m, Lane 1 — blinking once
+  t=9s  V1: Lane 1 -> Lane 2 (move aside, same speed 6 m/s)
+  t=10s  I1: MONITOR -> PREPARE
+  t=20s  I2: NORMAL -> MONITOR
+  t=28s  I1: PREPARE -> ACTIVE
+  t=39s  I2: MONITOR -> NORMAL
+  t=74s  TIMEOUT fallback I1: ACTIVE > 45s without passage — released to NORMAL
+  PASSAGE_CONFIRMED: 0  unsafe transitions: 0  gate rejections: 0  final: {'I1': 'NORMAL', 'I2': 'NORMAL', 'I3': 'NORMAL'}
+
+--- 4. Comms stale — 10 s gap in updates (t=21..30) ---
+  t=0s  I1: NORMAL -> MONITOR
+  t=8s  ALERT V1: gap 248 m <= 250 m, Lane 1 — blinking once
+  t=9s  V1: Lane 1 -> Lane 2 (move aside, same speed 6 m/s)
+  t=10s  I1: MONITOR -> PREPARE
+  t=20s  I2: NORMAL -> MONITOR
+  t=31s  STALE fallback I1: no update for 11s — released to NORMAL
+  t=31s  STALE fallback I2: no update for 11s — released to NORMAL
+  t=32s  RE-SYNC I1: NORMAL->PREPARE (step skipped after gap)
+  t=32s  I1: NORMAL -> PREPARE
+  t=32s  I2: NORMAL -> MONITOR
+  t=38s  I1: PREPARE -> ACTIVE
+  t=55s  PASSAGE_CONFIRMED I1 (exit 425 m, 3 consecutive updates)
+  t=55s  I1: ACTIVE -> NORMAL
+  t=60s  I2: MONITOR -> PREPARE
+  t=70s  I3: NORMAL -> MONITOR
+  t=78s  I2: PREPARE -> ACTIVE
+  PASSAGE_CONFIRMED: 1  unsafe transitions: 0  gate rejections: 0  final: {'I1': 'NORMAL', 'I2': 'ACTIVE', 'I3': 'MONITOR'}
+
+VERDICTS
+  PASS  Normal run: 3 passages, unsafe = 0
+  PASS  No activation: all NORMAL, 0 passages
+  PASS  Ambulance stops: timeout fallback, 0 false passages
+  PASS  Comms stale: stale fallback fired, unsafe = 0
+Overall: ALL PASS (4/4 scenarios)

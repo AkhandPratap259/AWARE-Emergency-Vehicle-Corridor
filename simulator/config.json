@@ -1,0 +1,59 @@
+{
+  "_note": "DRAFT defaults for AWARE Chunk 1 (Month 1). Every number here is a starting value for the user / guide to confirm \u2014 none of these come from the synopsis. Change them here only; simulator.py reads this file and nothing else.",
+  "active_timeout_s": 45,
+  "ambulance": {
+    "cruise_speed_mps": 10.0,
+    "route_length_m": 1400,
+    "start_m": 0
+  },
+  "junctions": [
+    {
+      "centre_m": 400,
+      "id": "I1"
+    },
+    {
+      "centre_m": 800,
+      "id": "I2"
+    },
+    {
+      "centre_m": 1200,
+      "id": "I3"
+    }
+  ],
+  "passage_boundary_m": 25,
+  "passage_confirm_consecutive_updates": 3,
+  "simulator_to_controller_link": "laptop via Wi-Fi (same hotspot, UDP/TCP socket): simulator + decision engine on laptop -> Signal Controller ESP32 via Wi-Fi, Signal Controller forwards via ESP-NOW to vehicles. No RSU, no Pi Zero 2 W (design locked 2026-11-19). No USB serial link between units.",
+  "thresholds_eta_s": {
+    "active": 12,
+    "monitor": 60,
+    "prepare": 30
+  },
+  "update_step_s": 1.0,
+  "vehicles": [
+    {
+      "heading": "toward I1",
+      "id": "V1",
+      "scenario": "potential conflict",
+      "segment": "approach-I1",
+      "speed_mps": 6.0,
+      "start_m": 280.0
+    },
+    {
+      "heading": "toward I2",
+      "id": "V2",
+      "scenario": "advance warning",
+      "segment": "approach-I2",
+      "speed_mps": 6.0,
+      "start_m": 560.0
+    },
+    {
+      "heading": "away from corridor",
+      "id": "V3",
+      "scenario": "no conflict",
+      "segment": "S9-separate",
+      "speed_mps": 5.0,
+      "start_m": 50.0
+    }
+  ],
+  "alert_range_m": 250
+}

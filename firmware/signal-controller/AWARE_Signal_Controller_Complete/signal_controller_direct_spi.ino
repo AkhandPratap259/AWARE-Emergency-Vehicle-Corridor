@@ -1,0 +1,434 @@
+// AWARE — Signal Controller (Junction Unit) — DIRECT SPI version
+// Built 2026-12-01. Replaces the MD_Parola version (signal_controller.ino).
+//
+// WHY THIS VERSION EXISTS:
+// The MD_Parola/MD_MAX72xx library version breaks when BOTH matrices
+// are chained — one matrix alone shows AMBULANCE PASSING fine, but
+// both together break completely. The direct-SPI test (100 kHz, no
+// library) proved both matrices work on 3V3. So this controller drives
+// the matrices with raw SPI writes only — no matrix library at all —
+// at the proven 100 kHz clock. The text is drawn from a small built-in
+// 5x7 font and scrolled by hand.
+//
+// WHAT THIS UNIT DOES, IN ORDER:
+//   1. Listens by ESP-NOW for the type-10 DecisionPacket from the
+//      ambulance (type 1 beacons are counted, not acted on).
+//   2. Checks the packet: type must be 10, integrity check must match.
+//      A bad packet is counted and ignored — never acted on.
+//   3. Applies the three junction states to the traffic modules.
+//   4. Drives the LED matrix (direct SPI): scrolling AMBULANCE PASSING
+//      while any junction is ACTIVE, CLEAR after a release, AWARE
+//      otherwise. All three messages scroll (each is wider than the
+//      16-column display).
+//   5. Safety nets: no valid decision for > 5 s -> all NORMAL (STALE);
+//      a junction ACTIVE for > 45 s -> NORMAL (TIMEOUT); more than
+//      one ACTIVE in one packet -> only the first stays ACTIVE.
+//   6. Optional test button (GPIO 19): runs one local test cycle
+//      (PREPARE 1 s -> ACTIVE 6 s -> RELEASE 2.5 s -> NORMAL) without
+//      the ambulance, for bench testing.
+//
+// FINAL PINS — use exactly these, no changes (standing rule 2026-11-19):
+//   I1 traffic module (3-in-1): R -> GPIO 25, Y -> GPIO 26, G -> GPIO 27
+//   I2 traffic module (3-in-1): R -> GPIO 32, Y -> GPIO 33, G -> GPIO 14
+//   I3 traffic module (3-in-1): R -> GPIO 16, Y -> GPIO 17, G -> GPIO 13
+//   Traffic modules: 4 pins only — GND, G, Y, R. NO VCC pin. Power comes
+//   through the R/Y/G pins from the ESP32. GND -> GND. No resistors
+//   (resistors are built into the modules). ACTIVE_HIGH = true.
+//   LED matrix (MAX7219 8x8 modules, 2 devices chained): DIN -> GPIO 23,
+//   CLK -> GPIO 18, CS -> GPIO 5. VCC -> 3V3 pin (FINAL 2026-12-01:
+//   5V caused intermittent bit errors because the ESP32 sends 3.3V
+//   signals; on 3V3 the logic levels match and the chain works).
+//   GND -> GND. Second matrix: DIN <- first matrix DOUT, CLK/CS/VCC/GND
+//   shared with the first matrix.
+//   Test button (OPTIONAL): one pin -> GPIO 19, other pin -> GND,
+//   INPUT_PULLUP. If you have no pushbutton, skip the button test.
+//   Serial Monitor: 115200.
+//
+// LIGHTS PER STATE — bench-test rule (user-specified 2026-11-19):
+//   NORMAL green, MONITOR green, PREPARE yellow, ACTIVE red,
+//   RELEASE yellow.
+//
+// LIBRARIES (Arduino IDE > Tools > Manage Libraries):
+//   NONE for the matrix (direct SPI only). WiFi + esp_now are built in.
+// BOARD: ESP32 Dev Module. Upload, then open Serial Monitor at 115200.
+//
+// PACKET FORMAT — MUST match ambulance_unit.ino exactly:
+//   type 10, i1/i2/i3 (0 NORMAL, 1 MONITOR, 2 PREPARE, 3 ACTIVE,
+//   4 RELEASE), alertV1/alertV2, check = FNV-1a over "AWARE-DEMO-KEY"
+//   + packet bytes before "check". Same as the Wokwi builds.
+
+#include <WiFi.h>
+#include <esp_now.h>
+#include <SPI.h>
+
+// ---------- FINAL CONFIG ----------
+const int R_PIN[3] = {25, 32, 16};   // I1, I2, I3 red
+const int Y_PIN[3] = {26, 33, 17};   // I1, I2, I3 yellow
+const int G_PIN[3] = {27, 14, 13};   // I1, I2, I3 green
+const int MATRIX_CS = 5;             // matrix CS (DIN 23, CLK 18 via VSPI)
+const int TEST_BTN_PIN = 19;         // optional, GPIO 19 -> GND
+const unsigned long STALE_MS = 5000;
+const unsigned long ACTIVE_TIMEOUT_MS = 45000;
+const unsigned long TEST_PREPARE_MS = 1000;
+const unsigned long TEST_ACTIVE_MS = 6000;
+const unsigned long TEST_RELEASE_MS = 2500;
+const unsigned long SCROLL_MS = 150;      // one column every 150 ms
+const unsigned long REINIT_MS = 5000;     // re-init both chips every 5 s (safety)
+const char DEMO_SECRET[] = "AWARE-DEMO-KEY";
+
+// Junction states (must match the Decision Engine)
+const uint8_t ST_NORMAL = 0, ST_MONITOR = 1, ST_PREPARE = 2;
+const uint8_t ST_ACTIVE = 3, ST_RELEASE = 4;
+
+struct __attribute__((packed)) DecisionPacket {
+  uint8_t type;            // 10
+  uint8_t i1, i2, i3;      // 0 NORMAL, 1 MONITOR, 2 PREPARE, 3 ACTIVE, 4 RELEASE
+  uint8_t alertV1, alertV2;
+  uint16_t check;
+};
+uint16_t integrityHash(const uint8_t *data, size_t len) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < sizeof(DEMO_SECRET) - 1; i++) {
+    h ^= (uint8_t)DEMO_SECRET[i]; h *= 16777619u;
+  }
+  for (size_t i = 0; i < len; i++) { h ^= data[i]; h *= 16777619u; }
+  return (uint16_t)(h ^ (h >> 16));
+}
+
+// ---------- MATRIX — DIRECT SPI ----------
+// MAX7219 registers
+const uint8_t REG_NOOP      = 0x00;
+const uint8_t REG_DECODE    = 0x09;
+const uint8_t REG_INTENSITY = 0x0A;
+const uint8_t REG_SCANLIMIT = 0x0B;
+const uint8_t REG_SHUTDOWN  = 0x0C;
+const uint8_t REG_TEST      = 0x0F;
+
+// Write one register on one device.
+// dev 0 = near chip (DIN from GPIO 23), dev 1 = far chip (DIN from dev 0 DOUT).
+// One CS transaction sends 32 bits: the first 16 bits clocked in end up
+// in dev 1, the last 16 bits end up in dev 0.
+void maxWrite(uint8_t dev, uint8_t reg, uint8_t data) {
+  SPI.beginTransaction(SPISettings(100000, MSBFIRST, SPI_MODE0));
+  digitalWrite(MATRIX_CS, LOW);
+  if (dev == 1) {
+    SPI.transfer(reg); SPI.transfer(data);        // goes to dev 1
+    SPI.transfer(REG_NOOP); SPI.transfer(0x00);   // stays in dev 0
+  } else {
+    SPI.transfer(REG_NOOP); SPI.transfer(0x00);   // goes to dev 1
+    SPI.transfer(reg); SPI.transfer(data);         // stays in dev 0
+  }
+  digitalWrite(MATRIX_CS, HIGH);
+  SPI.endTransaction();
+  delayMicroseconds(50);  // let the lines settle before the next write
+}
+
+void maxInit(uint8_t dev) {
+  maxWrite(dev, REG_TEST, 0x00);       // display test off
+  maxWrite(dev, REG_DECODE, 0x00);     // no decode
+  maxWrite(dev, REG_SCANLIMIT, 0x07);  // all 8 digits
+  maxWrite(dev, REG_INTENSITY, 0x03);  // intensity 3 (FINAL value)
+  maxWrite(dev, REG_SHUTDOWN, 0x01);   // normal operation
+  for (uint8_t d = 1; d <= 8; d++) maxWrite(dev, d, 0x00); // clear digits
+}
+
+void maxInitBoth() {
+  maxInit(0);
+  maxInit(1);
+}
+
+// ---------- 5x7 FONT ----------
+// Each glyph = 5 bytes, one per column (left to right).
+// Within a byte, bit 0 = TOP row, bit 6 = BOTTOM row, bit 7 unused.
+// Only the characters used by AWARE / AMBULANCE PASSING / CLEAR are here.
+const uint8_t FONT_SPACE[5] = {0x00, 0x00, 0x00, 0x00, 0x00};
+const uint8_t FONT_A[5] = {0x7E, 0x09, 0x09, 0x09, 0x7E};
+const uint8_t FONT_B[5] = {0x7F, 0x49, 0x49, 0x49, 0x36};
+const uint8_t FONT_C[5] = {0x3E, 0x41, 0x41, 0x41, 0x41};
+const uint8_t FONT_E[5] = {0x7F, 0x49, 0x49, 0x49, 0x49};
+const uint8_t FONT_G[5] = {0x3E, 0x41, 0x41, 0x49, 0x39};
+const uint8_t FONT_I[5] = {0x41, 0x41, 0x7F, 0x41, 0x41};
+const uint8_t FONT_L[5] = {0x7F, 0x40, 0x40, 0x40, 0x40};
+const uint8_t FONT_M[5] = {0x7F, 0x02, 0x04, 0x02, 0x7F};
+const uint8_t FONT_N[5] = {0x7F, 0x02, 0x04, 0x08, 0x7F};
+const uint8_t FONT_P[5] = {0x7F, 0x09, 0x09, 0x09, 0x06};
+const uint8_t FONT_R[5] = {0x7F, 0x09, 0x19, 0x29, 0x46};
+const uint8_t FONT_S[5] = {0x46, 0x49, 0x49, 0x49, 0x31};
+const uint8_t FONT_U[5] = {0x3F, 0x40, 0x40, 0x40, 0x3F};
+const uint8_t FONT_W[5] = {0x7F, 0x20, 0x10, 0x20, 0x7F};
+
+const uint8_t* getGlyph(char c) {
+  switch (c) {
+    case 'A': return FONT_A;
+    case 'B': return FONT_B;
+    case 'C': return FONT_C;
+    case 'E': return FONT_E;
+    case 'G': return FONT_G;
+    case 'I': return FONT_I;
+    case 'L': return FONT_L;
+    case 'M': return FONT_M;
+    case 'N': return FONT_N;
+    case 'P': return FONT_P;
+    case 'R': return FONT_R;
+    case 'S': return FONT_S;
+    case 'U': return FONT_U;
+    case 'W': return FONT_W;
+    default: return FONT_SPACE;  // space and any unknown char = blank
+  }
+}
+
+// Render one frame of scrolling text into the framebuffer and write it.
+// text: the message. scrollPos: left edge of the 16-column window into
+// the text strip (each char = 6 columns: 5 px + 1 spacing). The window
+// moves right as scrollPos grows, so the text moves left on the display.
+// Display: 16 columns (0-15), 8 rows (0-7, top to bottom).
+// fb[row][dev]: digit register for row (row+1) on dev; bit 7 = leftmost
+// column of that device, bit 0 = rightmost.
+void renderText(const char* text, int scrollPos) {
+  uint8_t fb[8][2] = {0};
+  int textLen = strlen(text);
+  int totalWidth = textLen * 6;
+  for (int dispCol = 0; dispCol < 16; dispCol++) {
+    int textCol = scrollPos + dispCol;
+    if (textCol < 0 || textCol >= totalWidth) continue;
+    int charIdx = textCol / 6;
+    int colInChar = textCol % 6;
+    if (colInChar == 5) continue;  // spacing column, blank
+    const uint8_t* glyph = getGlyph(text[charIdx]);
+    uint8_t colData = glyph[colInChar];  // 7 bits, bit 0 = top row
+    int dev = dispCol / 8;
+    int colInDev = dispCol % 8;
+    int bitPos = 7 - colInDev;  // bit 7 = leftmost column of the device
+    for (int row = 0; row < 7; row++) {
+      if (colData & (1 << row)) fb[row][dev] |= (1 << bitPos);
+    }
+  }
+  for (int row = 0; row < 8; row++) {
+    maxWrite(0, row + 1, fb[row][0]);
+    maxWrite(1, row + 1, fb[row][1]);
+  }
+}
+
+// ---------- STATE ----------
+uint8_t jState[3] = {ST_NORMAL, ST_NORMAL, ST_NORMAL};
+unsigned long activeSince[3] = {0, 0, 0};
+unsigned long lastDecision = 0;
+unsigned long decisionsOk = 0, decisionsBad = 0, beaconsSeen = 0;
+bool stale = true;
+
+// Test mode (button): 0 = off, 1 = PREPARE, 2 = ACTIVE, 3 = RELEASE
+uint8_t testPhase = 0;
+unsigned long testPhaseSince = 0;
+unsigned long lastBtn = 0;
+bool btnPrev = HIGH;
+
+// Matrix text: 0 = AWARE, 1 = AMBULANCE PASSING, 2 = CLEAR
+uint8_t matrixMode = 255;  // starts at 255 so the first setMatrix(0) draws
+const char* matrixText = "AWARE";
+int scrollPos = -16;
+unsigned long lastScroll = 0;
+unsigned long lastReinit = 0;
+
+// Forward declarations
+const char* stateName(uint8_t s);
+void setLights(int j, uint8_t s);
+void applyState(int j, uint8_t s, const char* why);
+void setMatrix(uint8_t mode);
+void updateMatrix();
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len);
+
+const char* stateName(uint8_t s) {
+  switch (s) {
+    case ST_MONITOR: return "MONITOR";
+    case ST_PREPARE: return "PREPARE";
+    case ST_ACTIVE: return "ACTIVE";
+    case ST_RELEASE: return "RELEASE";
+    default: return "NORMAL";
+  }
+}
+
+void setLights(int j, uint8_t s) {
+  // Bench-test rule: NORMAL green, MONITOR green, PREPARE yellow,
+  // ACTIVE red, RELEASE yellow. Only one colour per junction at a time.
+  digitalWrite(R_PIN[j], (s == ST_ACTIVE) ? HIGH : LOW);
+  digitalWrite(Y_PIN[j], (s == ST_PREPARE || s == ST_RELEASE) ? HIGH : LOW);
+  digitalWrite(G_PIN[j], (s == ST_NORMAL || s == ST_MONITOR) ? HIGH : LOW);
+}
+
+void applyState(int j, uint8_t s, const char* why) {
+  if (jState[j] == s) return;
+  if (s == ST_ACTIVE) activeSince[j] = millis();
+  jState[j] = s;
+  setLights(j, s);
+  Serial.print("[I"); Serial.print(j + 1); Serial.print("] -> ");
+  Serial.print(stateName(s)); Serial.print(" ("); Serial.print(why);
+  Serial.println(")");
+}
+
+void setMatrix(uint8_t mode) {
+  if (matrixMode == mode) return;
+  matrixMode = mode;
+  if (mode == 1) matrixText = "AMBULANCE PASSING";
+  else if (mode == 2) matrixText = "CLEAR";
+  else matrixText = "AWARE";
+  scrollPos = -16;  // restart the scroll so the text enters from the right
+  maxInitBoth();     // clear any scrambled register on a mode change
+  renderText(matrixText, scrollPos);
+  lastScroll = millis();
+}
+
+void updateMatrix() {
+  bool anyActive = (jState[0] == ST_ACTIVE || jState[1] == ST_ACTIVE || jState[2] == ST_ACTIVE);
+  bool anyRelease = (jState[0] == ST_RELEASE || jState[1] == ST_RELEASE || jState[2] == ST_RELEASE);
+  if (anyActive) setMatrix(1);
+  else if (anyRelease) setMatrix(2);
+  else setMatrix(0);
+  // Scroll one column every SCROLL_MS; re-rendering also corrects any
+  // stray pixel from a rare bit error.
+  if (millis() - lastScroll >= SCROLL_MS) {
+    lastScroll = millis();
+    int totalWidth = (int)strlen(matrixText) * 6;
+    scrollPos++;
+    if (scrollPos > totalWidth) scrollPos = -16;
+    renderText(matrixText, scrollPos);
+  }
+  // Safety re-init every 5 s: clears any control register that got
+  // scrambled during the run, then redraws the current frame. (The
+  // matrices-only test re-inits every cycle and stays good; the
+  // controller's old 60 s gap let a glitched chip stay dark too long.)
+  if (millis() - lastReinit >= REINIT_MS) {
+    lastReinit = millis();
+    maxInitBoth();
+    renderText(matrixText, scrollPos);
+  }
+}
+
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  (void)info;
+  if (len < 1) return;
+  if (data[0] == 1) { beaconsSeen++; return; }  // ambulance beacon: count only
+  if (data[0] != 10 || len < (int)sizeof(DecisionPacket)) return;
+  DecisionPacket d;
+  memcpy(&d, data, sizeof(d));
+  uint16_t want = integrityHash((uint8_t*)&d, sizeof(d) - sizeof(d.check));
+  if (d.check != want) {
+    decisionsBad++;
+    Serial.print("[ESP-NOW] BAD packet ignored (check mismatch), total bad: ");
+    Serial.println(decisionsBad);
+    return;
+  }
+  decisionsOk++;
+  lastDecision = millis();
+  if (stale) { stale = false; Serial.println("[ESP-NOW] link live again — decisions flowing"); }
+  // Safety gate: at most one ACTIVE. Keep the first, demote the rest.
+  uint8_t s[3] = {d.i1, d.i2, d.i3};
+  bool seenActive = false;
+  for (int j = 0; j < 3; j++) {
+    if (s[j] > ST_RELEASE) s[j] = ST_NORMAL;  // impossible state -> NORMAL
+    if (s[j] == ST_ACTIVE) {
+      if (seenActive) { s[j] = ST_PREPARE; Serial.println("[SAFETY GATE] second ACTIVE demoted to PREPARE"); }
+      else seenActive = true;
+    }
+  }
+  if (testPhase != 0) {
+    Serial.println("[TEST] real decision ignored — test mode running");
+    return;
+  }
+  for (int j = 0; j < 3; j++) applyState(j, s[j], "decision");
+  updateMatrix();
+}
+
+void selfTest() {
+  // Boot check: each junction R -> Y -> G once, 300 ms each, then NORMAL.
+  // If a colour does not light, check that module's pin first — do not
+  // change the pins.
+  Serial.println("[SELF-TEST] each junction R, Y, G in turn");
+  for (int j = 0; j < 3; j++) {
+    digitalWrite(R_PIN[j], HIGH); delay(300); digitalWrite(R_PIN[j], LOW);
+    digitalWrite(Y_PIN[j], HIGH); delay(300); digitalWrite(Y_PIN[j], LOW);
+    digitalWrite(G_PIN[j], HIGH); delay(300); digitalWrite(G_PIN[j], LOW);
+  }
+  for (int j = 0; j < 3; j++) setLights(j, ST_NORMAL);
+  setMatrix(0);
+  Serial.println("[SELF-TEST] done — all junctions NORMAL, matrix AWARE");
+}
+
+void setup() {
+  Serial.begin(115200);
+  for (int j = 0; j < 3; j++) {
+    pinMode(R_PIN[j], OUTPUT); pinMode(Y_PIN[j], OUTPUT); pinMode(G_PIN[j], OUTPUT);
+    setLights(j, ST_NORMAL);
+  }
+  pinMode(TEST_BTN_PIN, INPUT_PULLUP);
+  pinMode(MATRIX_CS, OUTPUT);
+  digitalWrite(MATRIX_CS, HIGH);
+  // WiFi + ESP-NOW FIRST: starting the radio draws a short current
+  // spike. If the matrix is set up before that spike, the voltage dip
+  // can wipe the matrix chips' setup and they wake up random — a
+  // different display on every EN press. So the radio starts first,
+  // the power settles, and the matrix is set up LAST.
+  WiFi.mode(WIFI_STA);
+  Serial.print("[WiFi] controller MAC: "); Serial.println(WiFi.macAddress());
+  if (esp_now_init() != ESP_OK) { Serial.println("[ESP-NOW] init FAILED"); }
+  else { esp_now_register_recv_cb(onReceive); }
+  Serial.println("[ESP-NOW] listening for type-10 decisions");
+  delay(500);  // let the power rail settle after the radio startup
+  SPI.begin(18, -1, 23, MATRIX_CS);  // SCK, MISO (none), MOSI, SS (VSPI)
+  maxInitBoth();
+  lastReinit = millis();
+  setMatrix(0);
+  Serial.println("AWARE SIGNAL CONTROLLER (DIRECT SPI, 5s re-init) — boot complete");
+  Serial.println("Waiting for the ambulance decision (or press TEST button, GPIO 19)");
+  selfTest();
+}
+
+void loop() {
+  // --- Test button (optional): press once for one local test cycle ---
+  bool btn = digitalRead(TEST_BTN_PIN);
+  if (btn == LOW && btnPrev == HIGH && millis() - lastBtn > 300 && testPhase == 0) {
+    lastBtn = millis();
+    testPhase = 1; testPhaseSince = millis();
+    applyState(0, ST_PREPARE, "TEST button");
+    Serial.println("[TEST] test cycle started: I1 PREPARE 1 s -> ACTIVE 6 s -> RELEASE 2.5 s");
+  }
+  btnPrev = btn;
+  if (testPhase == 1 && millis() - testPhaseSince >= TEST_PREPARE_MS) {
+    testPhase = 2; testPhaseSince = millis();
+    applyState(0, ST_ACTIVE, "TEST button");
+    updateMatrix();
+  } else if (testPhase == 2 && millis() - testPhaseSince >= TEST_ACTIVE_MS) {
+    testPhase = 3; testPhaseSince = millis();
+    applyState(0, ST_RELEASE, "TEST button");
+    updateMatrix();
+  } else if (testPhase == 3 && millis() - testPhaseSince >= TEST_RELEASE_MS) {
+    testPhase = 0;
+    applyState(0, ST_NORMAL, "TEST button");
+    updateMatrix();
+    Serial.println("[TEST] test cycle done — I1 NORMAL, listening again");
+  }
+
+  // --- Stale fallback: no valid decision for > 5 s -> all NORMAL ---
+  if (!stale && testPhase == 0 && millis() - lastDecision > STALE_MS) {
+    stale = true;
+    Serial.println("[STALE] no decision for 5 s — all junctions NORMAL");
+    for (int j = 0; j < 3; j++) applyState(j, ST_NORMAL, "STALE");
+    updateMatrix();
+  }
+
+  // --- ACTIVE timeout: a junction ACTIVE for > 45 s -> NORMAL ---
+  if (testPhase == 0) {
+    for (int j = 0; j < 3; j++) {
+      if (jState[j] == ST_ACTIVE && activeSince[j] != 0 &&
+          millis() - activeSince[j] > ACTIVE_TIMEOUT_MS) {
+        Serial.print("[TIMEOUT] I"); Serial.print(j + 1);
+        Serial.println(" ACTIVE 45 s without passage — NORMAL");
+        applyState(j, ST_NORMAL, "TIMEOUT");
+        updateMatrix();
+      }
+    }
+  }
+
+  // --- Matrix scroll / refresh step (must run every loop) ---
+  updateMatrix();
+  delay(10);
+}
